@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""CUPS backend that sends a job to the Pico print server.
+
+Device address: picoprint://ADDRESS/ . The token is read from TOKEN_FILE.
+CUPS has already converted the job with the printer's driver when it gets here.
+"""
+import fcntl
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
+
+TOKEN_FILE = os.environ.get("PICOPRINT_TOKEN_FILE", "/etc/cups/picoprint-token")
+RUN_DIR = os.environ.get("PICOPRINT_RUN_DIR", "/run")
+RESTART_EVERY = 600  # seconds
+
+
+def log(level, text):
+    print(f"{level}: {text}", file=sys.stderr, flush=True)
+
+
+def call(url, token=None, data=None, timeout=10):
+    request = urllib.request.Request(url, data=data, headers={"X-Token": token} if token else {})
+    if data is not None:
+        request.add_header("Content-Type", "application/octet-stream")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            return json.load(answer)
+    except urllib.error.HTTPError as error:
+        return json.load(error)
+
+
+def problem(pico):
+    """Return (what is wrong or "", True if the Pico answers but sees no printer)."""
+    try:
+        status = call(pico + "/status")
+    except (OSError, ValueError):
+        return "the Pico does not answer: is it on and connected to Wi-Fi?", False
+    if not status.get("ok"):
+        return f"the Pico cannot reach the printer: {status.get('message')}", True
+    if status["paper_empty"]:
+        return "out of paper", False
+    if status["error"]:
+        return "the printer reports an error (door, paper jam or toner)", False
+    return "", False
+
+
+def restart(pico, token):
+    """Now and then the Pico loses sight of the printer until it restarts."""
+    mark = os.path.join(RUN_DIR, "picoprint-restart")
+    if os.path.exists(mark) and time.time() - os.path.getmtime(mark) < RESTART_EVERY:
+        return False
+    with open(mark, "w"):
+        pass
+    log("INFO", "the Pico does not see the printer, restarting it")
+    try:
+        call(pico + "/restart", token, b"")
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def main():
+    if len(sys.argv) == 1:  # CUPS asks which devices exist
+        print('network picoprint "Unknown" "USB printer on a Pico print server"')
+        return 0
+    if len(sys.argv) not in (6, 7):
+        log("ERROR", "usage: picoprint job user title copies options [file]")
+        return 1
+    pico = "http://" + urlparse(os.environ["DEVICE_URI"]).netloc
+    with open(TOKEN_FILE) as f:
+        token = f.read().strip()
+    if len(sys.argv) == 7:
+        with open(sys.argv[6], "rb") as f:
+            data = f.read() * int(sys.argv[4])
+    else:
+        data = sys.stdin.buffer.read()  # copies are already in the data
+    if not data:
+        return 0
+
+    with open(os.path.join(RUN_DIR, "picoprint.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one job at a time
+        wrong, no_printer = problem(pico)
+        if no_printer and restart(pico, token):
+            for _ in range(12):
+                time.sleep(5)
+                wrong, no_printer = problem(pico)
+                if not wrong:
+                    break
+        if wrong:
+            log("ERROR", wrong)
+            return 1
+        log("INFO", f"sending {len(data)} bytes")
+        try:
+            answer = call(pico + "/print", token, data, timeout=180)
+        except (OSError, ValueError) as error:
+            log("ERROR", f"sending failed: {error}")
+            return 1
+    if not answer.get("ok"):
+        log("ERROR", f"the Pico answered: {answer.get('message') or answer}")
+        return 1
+    log("INFO", "sent to the printer")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
